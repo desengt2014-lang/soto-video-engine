@@ -1,14 +1,14 @@
 FROM python:3.11-slim
 
+# FFmpeg + fuentes (necesarias para quemar los subtítulos .ass)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
-    fonts-dejavu-core \
+        ffmpeg fonts-dejavu-core fontconfig \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
-RUN pip install --no-cache-dir fastapi uvicorn python-multipart edge-tts requests
-
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 
 EXPOSE 5000
