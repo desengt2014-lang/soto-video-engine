@@ -476,3 +476,62 @@ async def editar_avanzado(
     except Exception as e:                               # noqa: BLE001
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(500, f"Error procesando el video: {e}")
+@app.post("/variantes_capcut")
+async def variantes_capcut(
+    background_tasks: BackgroundTasks,
+    video: UploadFile = File(...),
+    cantidad: int = Form(10),
+    prefijo: str = Form("GTA_v")
+):
+    import random, zipfile
+
+    job_id = str(uuid.uuid4())[:8]
+    work_dir = f"/tmp/capcut_{job_id}"
+    os.makedirs(work_dir, exist_ok=True)
+
+    input_path = os.path.join(work_dir, "original.mp4")
+    with open(input_path, "wb") as f:
+        f.write(await video.read())
+
+    zip_path = f"/tmp/variantes_{job_id}.zip"
+    archivos_generados = []
+
+    for i in range(1, cantidad + 1):
+        vel = round(random.uniform(0.988, 1.012), 4)
+        pts = round(1.0 / vel, 5)
+        brillo = round(random.uniform(-0.012, 0.012), 4)
+        contraste = round(random.uniform(0.988, 1.012), 4)
+        saturacion = round(random.uniform(0.988, 1.012), 4)
+        vol_db = round(random.uniform(-0.3, 0.3), 2)
+
+        out_name = f"{prefijo}{i:02d}.mp4"
+        out_path = os.path.join(work_dir, out_name)
+
+        vf = f"setpts={pts}*PTS,eq=brightness={brillo}:contrast={contraste}:saturation={saturacion}"
+        af = f"atempo={vel},volume={vol_db}dB"
+
+        cmd = [
+            "ffmpeg", "-y", "-i", input_path,
+            "-vf", vf,
+            "-af", af,
+            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-map_metadata", "-1",
+            "-movflags", "+faststart",
+            out_path
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        archivos_generados.append((out_path, out_name))
+
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+        for full_p, arc_name in archivos_generados:
+            zf.write(full_p, arc_name)
+
+    def _limpiar():
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+
+    background_tasks.add_task(_limpiar)
+    return FileResponse(zip_path, media_type="application/zip", filename=f"variantes_{job_id}.zip")
