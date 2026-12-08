@@ -10,6 +10,10 @@ POST /editar_avanzado
       - banner con título arriba,
       - micro-variaciones anti-duplicado y metadatos borrados.
 
+POST /variantes_capcut
+    Recibe un video ya editado en CapCut (.mp4).
+    Devuelve un ZIP con N variantes en calidad CRF 18 sin voltear subtítulos.
+
 GET /health
 """
 import asyncio
@@ -30,7 +34,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="video-engine", version="2.0.0")
+app = FastAPI(title="video-engine", version="2.1.0")
 
 # ----------------------------------------------------------------------------
 # Configuración (se puede cambiar con variables de entorno en Easypanel)
@@ -78,9 +82,9 @@ async def sondear(path: Path) -> dict:
         ]
     )
     data = json.loads(out)
-    info = {"dur": float(data.get("format", {}).get("duration", 0) or 0)}
+    info = {"dur": float(data.get("format", {}).get("duration", 0) or 0), "has_audio": False}
     for s in data.get("streams", []):
-        if s.get("codec_type") == "video":
+        if s.get("codec_type") == "video" and "w" not in info:
             info["w"], info["h"] = int(s["width"]), int(s["height"])
             # Si el clip trae rotación (móvil), intercambia ancho/alto
             for sd in s.get("side_data_list", []) or []:
@@ -88,7 +92,8 @@ async def sondear(path: Path) -> dict:
                     info["w"], info["h"] = info["h"], info["w"]
             if not info["dur"]:
                 info["dur"] = float(s.get("duration", 0) or 0)
-            break
+        elif s.get("codec_type") == "audio":
+            info["has_audio"] = True
     return info
 
 
@@ -476,62 +481,90 @@ async def editar_avanzado(
     except Exception as e:                               # noqa: BLE001
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(500, f"Error procesando el video: {e}")
+
+
 @app.post("/variantes_capcut")
 async def variantes_capcut(
-    background_tasks: BackgroundTasks,
     video: UploadFile = File(...),
     cantidad: int = Form(10),
-    prefijo: str = Form("GTA_v")
+    prefijo: str = Form("GTA_v"),
 ):
-    import random, zipfile
+    if not 1 <= cantidad <= 20:
+        raise HTTPException(422, "cantidad debe estar entre 1 y 20")
 
-    job_id = str(uuid.uuid4())[:8]
-    work_dir = f"/tmp/capcut_{job_id}"
-    os.makedirs(work_dir, exist_ok=True)
+    job = uuid.uuid4().hex[:8]
+    workdir = Path(tempfile.mkdtemp(prefix=f"capcut_{job}_"))
+    limpiar = BackgroundTask(shutil.rmtree, workdir, ignore_errors=True)
 
-    input_path = os.path.join(work_dir, "original.mp4")
-    with open(input_path, "wb") as f:
-        f.write(await video.read())
+    try:
+        async with _gate:
+            input_path = workdir / "original.mp4"
+            await asyncio.to_thread(guardar, video, input_path)
+            info = await sondear(input_path)
+            has_audio = info.get("has_audio", False)
 
-    zip_path = f"/tmp/variantes_{job_id}.zip"
-    archivos_generados = []
+            rng = random.Random(job)
+            archivos: List[Path] = []
 
-    for i in range(1, cantidad + 1):
-        vel = round(random.uniform(0.988, 1.012), 4)
-        pts = round(1.0 / vel, 5)
-        brillo = round(random.uniform(-0.012, 0.012), 4)
-        contraste = round(random.uniform(0.988, 1.012), 4)
-        saturacion = round(random.uniform(0.988, 1.012), 4)
-        vol_db = round(random.uniform(-0.3, 0.3), 2)
+            for i in range(1, cantidad + 1):
+                vel = round(rng.uniform(0.988, 1.012), 4)
+                pts = round(1.0 / vel, 5)
+                brillo = round(rng.uniform(-0.012, 0.012), 4)
+                contraste = round(rng.uniform(0.988, 1.012), 4)
+                saturacion = round(rng.uniform(0.988, 1.012), 4)
+                vol_db = round(rng.uniform(-0.3, 0.3), 2)
 
-        out_name = f"{prefijo}{i:02d}.mp4"
-        out_path = os.path.join(work_dir, out_name)
+                out_name = f"{prefijo}{i:02d}.mp4"
+                out_path = workdir / out_name
+                vf = f"setpts={pts}*PTS,eq=brightness={brillo}:contrast={contraste}:saturation={saturacion}"
 
-        vf = f"setpts={pts}*PTS,eq=brightness={brillo}:contrast={contraste}:saturation={saturacion}"
-        af = f"atempo={vel},volume={vol_db}dB"
+                if has_audio:
+                    cmd = [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(input_path),
+                        "-vf", vf,
+                        "-af", f"atempo={vel},volume={vol_db}dB",
+                        "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+                        "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
+                        "-c:a", "aac", "-b:a", "192k",
+                        "-map_metadata", "-1", "-map_chapters", "-1",
+                        "-fflags", "+bitexact",
+                        "-movflags", "+faststart",
+                        str(out_path),
+                    ]
+                else:
+                    cmd = [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(input_path),
+                        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                        "-vf", vf,
+                        "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+                        "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
+                        "-c:a", "aac", "-b:a", "128k",
+                        "-shortest",
+                        "-map_metadata", "-1", "-map_chapters", "-1",
+                        "-fflags", "+bitexact",
+                        "-movflags", "+faststart",
+                        str(out_path),
+                    ]
 
-        cmd = [
-            "ffmpeg", "-y", "-i", input_path,
-            "-vf", vf,
-            "-af", af,
-            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
-            "-map_metadata", "-1",
-            "-movflags", "+faststart",
-            out_path
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        archivos_generados.append((out_path, out_name))
+                await run(cmd, cwd=str(workdir))
+                archivos.append(out_path)
 
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
-        for full_p, arc_name in archivos_generados:
-            zf.write(full_p, arc_name)
+            zip_path = workdir / f"variantes_{job}.zip"
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+                for a in archivos:
+                    zf.write(a, arcname=a.name)
 
-    def _limpiar():
-        shutil.rmtree(work_dir, ignore_errors=True)
-        if os.path.exists(zip_path):
-            os.remove(zip_path)
-
-    background_tasks.add_task(_limpiar)
-    return FileResponse(zip_path, media_type="application/zip", filename=f"variantes_{job_id}.zip")
+        return FileResponse(
+            zip_path,
+            media_type="application/zip",
+            filename=zip_path.name,
+            background=limpiar,
+        )
+    except HTTPException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except Exception as e:                               # noqa: BLE001
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(500, f"Error generando variantes CapCut: {e}")
