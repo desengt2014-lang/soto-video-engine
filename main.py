@@ -12,7 +12,8 @@ POST /editar_avanzado
 
 POST /variantes_capcut
     Recibe un video ya editado en CapCut (.mp4).
-    Devuelve un ZIP con N variantes en calidad CRF 18 sin voltear subtítulos.
+    Devuelve un ZIP con N variantes en alta calidad (CRF 19, preset veryfast)
+    sin voltear subtítulos y optimizado para archivos pesados.
 
 GET /health
 """
@@ -34,7 +35,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="video-engine", version="2.1.0")
+app = FastAPI(title="video-engine", version="2.2.0")
 
 # ----------------------------------------------------------------------------
 # Configuración (se puede cambiar con variables de entorno en Easypanel)
@@ -86,7 +87,6 @@ async def sondear(path: Path) -> dict:
     for s in data.get("streams", []):
         if s.get("codec_type") == "video" and "w" not in info:
             info["w"], info["h"] = int(s["width"]), int(s["height"])
-            # Si el clip trae rotación (móvil), intercambia ancho/alto
             for sd in s.get("side_data_list", []) or []:
                 if "rotation" in sd and abs(int(float(sd["rotation"]))) in (90, 270):
                     info["w"], info["h"] = info["h"], info["w"]
@@ -112,9 +112,8 @@ def guardar(up: UploadFile, destino: Path) -> None:
 # ----------------------------------------------------------------------------
 async def sintetizar(texto: str, voz: str, velocidad: str, mp3: Path) -> List[Palabra]:
     try:
-        # edge-tts >= 7 necesita pedir WordBoundary de forma explícita
         com = edge_tts.Communicate(texto, voz, rate=velocidad, boundary="WordBoundary")
-    except TypeError:                              # versiones antiguas
+    except TypeError:
         com = edge_tts.Communicate(texto, voz, rate=velocidad)
 
     palabras: List[Palabra] = []
@@ -123,7 +122,7 @@ async def sintetizar(texto: str, voz: str, velocidad: str, mp3: Path) -> List[Pa
             if ch["type"] == "audio":
                 f.write(ch["data"])
             elif ch["type"] == "WordBoundary":
-                ini = ch["offset"] / 1e7           # unidades de 100 ns -> s
+                ini = ch["offset"] / 1e7
                 palabras.append((ini, ini + ch["duration"] / 1e7, ch["text"]))
     if mp3.stat().st_size == 0:
         raise RuntimeError("edge-tts no devolvió audio (revisa la voz o la red del contenedor).")
@@ -131,7 +130,6 @@ async def sintetizar(texto: str, voz: str, velocidad: str, mp3: Path) -> List[Pa
 
 
 def palabras_de_respaldo(guion: str, dur: float) -> List[Palabra]:
-    """Si la voz no entrega WordBoundary, reparte las palabras en partes iguales."""
     ws = guion.split()
     if not ws:
         return []
@@ -181,10 +179,6 @@ def construir_ass(
     dur_final: float,
     resaltar: bool = True,
 ) -> str:
-    """
-    `factor` = velocidad de la variante. Los tiempos se dividen entre `factor`
-    para que los subtítulos sigan sincronizados con el audio acelerado/frenado.
-    """
     fs_titulo = 68 if len(titulo) <= 45 else 56 if len(titulo) <= 80 else 46
     cab = (
         "[Script Info]\n"
@@ -195,7 +189,6 @@ def construir_ass(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        # Subtítulos: blanco, borde negro grueso, centrados (Alignment 5)
         f"Style: Sub,{FONT_NAME},100,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
         "-1,0,0,0,100,100,0,0,1,11,0,5,70,70,0,1\n"
         f"Style: Banner,{FONT_NAME},{fs_titulo},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
@@ -211,8 +204,7 @@ def construir_ass(
             f"{{\\an5\\pos({W // 2},{BANNER_H // 2})}}{_limpio(titulo)}"
         )
 
-    # Lista plana de tokens con su grupo
-    tokens: List[Tuple[float, float, int, int]] = []     # ini, fin, grupo, pos_en_grupo
+    tokens: List[Tuple[float, float, int, int]] = []
     grupos = agrupar(palabras)
     textos: List[List[str]] = []
     for gi, g in enumerate(grupos):
@@ -251,20 +243,19 @@ def construir_ass(
 @dataclass
 class Variante:
     idx: int
-    velocidad: float      # 0.97 – 1.03
-    zoom: float           # 1.01 – 1.05
-    brillo: float         # eq
+    velocidad: float
+    zoom: float
+    brillo: float
     contraste: float
     saturacion: float
     espejo: bool
     crf: int
-    dx: int               # micro-desplazamiento del recorte
+    dx: int
     dy: int
-    offset_musica: float  # segundo desde el que empieza la música
+    offset_musica: float
 
 
 def _espaciado(n: int, lo: float, hi: float, rng: random.Random) -> List[float]:
-    """n valores repartidos por todo el rango (sin repetir) y mezclados."""
     vals = [lo + (hi - lo) * ((i + rng.random()) / n) for i in range(n)]
     rng.shuffle(vals)
     return vals
@@ -284,7 +275,7 @@ def generar_variantes(n: int, permitir_espejo: bool, seed: str) -> List[Variante
                 brillo=round(rng.uniform(-0.03, 0.03), 3),
                 contraste=round(rng.uniform(0.97, 1.05), 3),
                 saturacion=round(rng.uniform(0.96, 1.08), 3),
-                espejo=bool(permitir_espejo and i % 2 == 1),   # alterna espejo
+                espejo=bool(permitir_espejo and i % 2 == 1),
                 crf=rng.randint(20, 23),
                 dx=rng.randint(-6, 6),
                 dy=rng.randint(-6, 6),
@@ -304,7 +295,6 @@ def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
     flip = ",hflip" if v.espejo else ""
 
     if modo == "difuminado":
-        # Clip completo centrado sobre fondo difuminado (ideal para 16:9 de PS5)
         fw = _par(W * v.zoom)
         vf = (
             f"[0:v]setpts=PTS/{s:.4f},fps=30{flip},split=2[a][b];"
@@ -313,7 +303,6 @@ def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{eq},format=yuv420p[v0];"
         )
     else:
-        # Relleno: escala para cubrir 1080x1920 con micro-zoom y recorta
         w, h = info["w"], info["h"]
         f = max(W * v.zoom / w, H * v.zoom / h)
         sw, sh = _par(math.ceil(w * f)), _par(math.ceil(h * f))
@@ -324,7 +313,6 @@ def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
             f"crop={W}:{H}:{cx}:{cy},{eq},format=yuv420p[v0];"
         )
 
-    # Franja oscura arriba + .ass (título y subtítulos se queman juntos)
     vf += (
         f"[v0]drawbox=x=0:y=0:w=iw:h={BANNER_H}:color=black@0.6:t=fill,"
         f"ass=filename={ass_name}:fontsdir={FONTS_DIR}[vout];"
@@ -335,9 +323,7 @@ def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
         off = v.offset_musica
         fade_ini = max(T - 1.5, 0)
         af = (
-            # locución al 100 %, rellena con silencio hasta T
             f"[1:a]apad=whole_dur={T:.3f},atrim=0:{T:.3f},asetpts=PTS-STARTPTS,{fmt}[voz];"
-            # música al 14 %, recortada a la duración exacta T y con fade final
             f"[2:a]atrim={off:.3f}:{off + T:.3f},asetpts=PTS-STARTPTS,{fmt},"
             f"volume={MUSIC_VOLUME},afade=t=out:st={fade_ini:.3f}:d=1.5[mus];"
             "[voz][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
@@ -363,7 +349,7 @@ async def renderizar(workdir: Path, info: dict, v: Variante, T: float, hay_music
     fc = construir_filtros(info, v, T, hay_musica, modo, ass_name)
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-           "-stream_loop", "-1", "-i", "mudo.mp4",      # video en bucle si es más corto que T
+           "-stream_loop", "-1", "-i", "mudo.mp4",
            "-i", "voz.mp3"]
     if hay_musica:
         cmd += ["-stream_loop", "-1", "-i", "musica.mp3"]
@@ -375,7 +361,7 @@ async def renderizar(workdir: Path, info: dict, v: Variante, T: float, hay_music
         "-pix_fmt", "yuv420p", "-r", "30", "-threads", FFMPEG_THREADS,
         "-c:a", "aac", "-b:a", "160k", "-ar", "44100",
         "-movflags", "+faststart",
-        "-map_metadata", "-1", "-map_chapters", "-1",        # borra metadatos
+        "-map_metadata", "-1", "-map_chapters", "-1",
         "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact",
         salida,
     ]
@@ -405,7 +391,6 @@ async def editar_avanzado(
     ajustar_a: str = Form("locucion", description="locucion | video"),
     resaltar_palabra: bool = Form(True),
 ):
-    # ---- Validación ---------------------------------------------------------
     if not 1 <= variantes <= 20:
         raise HTTPException(422, "variantes debe estar entre 1 y 20")
     if not re.fullmatch(r"[+-]\d{1,3}%", velocidad.strip()):
@@ -430,12 +415,11 @@ async def editar_avanzado(
             if hay_musica:
                 await asyncio.to_thread(guardar, musica, workdir / "musica.mp3")
 
-            # a) Silenciar el audio original por completo (-an)
             try:
                 await run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                            "-i", "crudo.mp4", "-an", "-c:v", "copy",
                            "-map_metadata", "-1", "mudo.mp4"], cwd=str(workdir))
-            except RuntimeError:       # códec que no admite copy en mp4: recodifica
+            except RuntimeError:
                 await run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                            "-i", "crudo.mp4", "-an", "-c:v", "libx264", "-preset", "ultrafast",
                            "-crf", "18", "-map_metadata", "-1", "mudo.mp4"], cwd=str(workdir))
@@ -444,17 +428,14 @@ async def editar_avanzado(
             if "w" not in info or info["dur"] <= 0:
                 raise RuntimeError("No se pudo leer el video de entrada.")
 
-            # b) Locución + timestamps palabra por palabra
             palabras = await sintetizar(guion, voz.strip(), velocidad.strip(), workdir / "voz.mp3")
             dur_voz = (await sondear(workdir / "voz.mp3"))["dur"]
             if not palabras:
                 palabras = palabras_de_respaldo(guion, dur_voz)
 
-            # Duración objetivo T (en tiempo "fuente", antes del cambio de velocidad)
             T = dur_voz + 0.5 if ajustar_a == "locucion" else info["dur"]
             T = min(T, MAX_SECONDS)
 
-            # e) Variantes
             lista = generar_variantes(variantes, permitir_espejo, seed=job)
             archivos: List[Path] = []
             for v in lista:
@@ -478,7 +459,7 @@ async def editar_avanzado(
     except HTTPException:
         shutil.rmtree(workdir, ignore_errors=True)
         raise
-    except Exception as e:                               # noqa: BLE001
+    except Exception as e:
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(500, f"Error procesando el video: {e}")
 
@@ -504,57 +485,56 @@ async def variantes_capcut(
             has_audio = info.get("has_audio", False)
 
             rng = random.Random(job)
-            archivos: List[Path] = []
-
-            for i in range(1, cantidad + 1):
-                vel = round(rng.uniform(0.988, 1.012), 4)
-                pts = round(1.0 / vel, 5)
-                brillo = round(rng.uniform(-0.012, 0.012), 4)
-                contraste = round(rng.uniform(0.988, 1.012), 4)
-                saturacion = round(rng.uniform(0.988, 1.012), 4)
-                vol_db = round(rng.uniform(-0.3, 0.3), 2)
-
-                out_name = f"{prefijo}{i:02d}.mp4"
-                out_path = workdir / out_name
-                vf = f"setpts={pts}*PTS,eq=brightness={brillo}:contrast={contraste}:saturation={saturacion}"
-
-                if has_audio:
-                    cmd = [
-                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", str(input_path),
-                        "-vf", vf,
-                        "-af", f"atempo={vel},volume={vol_db}dB",
-                        "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                        "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
-                        "-c:a", "aac", "-b:a", "192k",
-                        "-map_metadata", "-1", "-map_chapters", "-1",
-                        "-fflags", "+bitexact",
-                        "-movflags", "+faststart",
-                        str(out_path),
-                    ]
-                else:
-                    cmd = [
-                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", str(input_path),
-                        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                        "-vf", vf,
-                        "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                        "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
-                        "-c:a", "aac", "-b:a", "128k",
-                        "-shortest",
-                        "-map_metadata", "-1", "-map_chapters", "-1",
-                        "-fflags", "+bitexact",
-                        "-movflags", "+faststart",
-                        str(out_path),
-                    ]
-
-                await run(cmd, cwd=str(workdir))
-                archivos.append(out_path)
-
             zip_path = workdir / f"variantes_{job}.zip"
+
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
-                for a in archivos:
-                    zf.write(a, arcname=a.name)
+                for i in range(1, cantidad + 1):
+                    vel = round(rng.uniform(0.988, 1.012), 4)
+                    pts = round(1.0 / vel, 5)
+                    brillo = round(rng.uniform(-0.012, 0.012), 4)
+                    contraste = round(rng.uniform(0.988, 1.012), 4)
+                    saturacion = round(rng.uniform(0.988, 1.012), 4)
+                    vol_db = round(rng.uniform(-0.3, 0.3), 2)
+
+                    out_name = f"{prefijo}{i:02d}.mp4"
+                    out_path = workdir / out_name
+                    vf = f"setpts={pts}*PTS,eq=brightness={brillo}:contrast={contraste}:saturation={saturacion}"
+
+                    if has_audio:
+                        cmd = [
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(input_path),
+                            "-vf", vf,
+                            "-af", f"atempo={vel},volume={vol_db}dB",
+                            "-c:v", "libx264", "-crf", "19", "-preset", "veryfast",
+                            "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
+                            "-c:a", "aac", "-b:a", "160k",
+                            "-map_metadata", "-1", "-map_chapters", "-1",
+                            "-fflags", "+bitexact",
+                            "-movflags", "+faststart",
+                            str(out_path),
+                        ]
+                    else:
+                        cmd = [
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(input_path),
+                            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                            "-vf", vf,
+                            "-c:v", "libx264", "-crf", "19", "-preset", "veryfast",
+                            "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
+                            "-c:a", "aac", "-b:a", "128k",
+                            "-shortest",
+                            "-map_metadata", "-1", "-map_chapters", "-1",
+                            "-fflags", "+bitexact",
+                            "-movflags", "+faststart",
+                            str(out_path),
+                        ]
+
+                    await run(cmd, cwd=str(workdir))
+                    zf.write(out_path, arcname=out_name)
+                    out_path.unlink(missing_ok=True)
+
+            input_path.unlink(missing_ok=True)
 
         return FileResponse(
             zip_path,
@@ -565,6 +545,6 @@ async def variantes_capcut(
     except HTTPException:
         shutil.rmtree(workdir, ignore_errors=True)
         raise
-    except Exception as e:                               # noqa: BLE001
+    except Exception as e:
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(500, f"Error generando variantes CapCut: {e}")
