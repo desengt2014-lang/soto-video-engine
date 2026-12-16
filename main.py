@@ -3,17 +3,19 @@ video-engine  ·  FastAPI + FFmpeg + edge-tts
 ------------------------------------------------------------
 POST /editar_avanzado
     Recibe un clip crudo (.mp4), música opcional (.mp3) y un guion.
-    Devuelve un ZIP con N variantes únicas en 1080x1920 (9:16), con:
-      - audio original silenciado,
-      - locución edge-tts al 100 % + música al 14 %,
-      - subtítulos .ass dinámicos (palabra por palabra) en el centro,
-      - banner con título arriba,
-      - micro-variaciones anti-duplicado y metadatos borrados.
+    Devuelve un ZIP con N variantes únicas en 1080x1920 (9:16).
 
 POST /variantes_capcut
     Recibe un video ya editado en CapCut (.mp4).
-    Devuelve un ZIP con N variantes en alta calidad (CRF 19, preset veryfast)
-    sin voltear subtítulos y optimizado para archivos pesados.
+    Devuelve un ZIP con N variantes en alta calidad (CRF 19, preset veryfast).
+
+POST /preparar_proxy
+    Recibe un video largo (.mp4) y devuelve una copia ligera 360p a 1 fps
+    para enviarla a Gemini Vision sin saturar la RAM del VPS.
+
+POST /cortar_tramo
+    Recibe el video original (.mp4), inicio_seg y duracion_seg,
+    y extrae el corte exacto sin pérdida (-c copy).
 
 GET /health
 """
@@ -35,27 +37,20 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="video-engine", version="2.2.0")
+app = FastAPI(title="video-engine", version="2.3.0")
 
-# ----------------------------------------------------------------------------
-# Configuración (se puede cambiar con variables de entorno en Easypanel)
-# ----------------------------------------------------------------------------
 W, H = 1080, 1920
-BANNER_H = 300                                   # alto de la franja superior
-MUSIC_VOLUME = 0.14                              # música al 14 %
+BANNER_H = 300
+MUSIC_VOLUME = 0.14
 FONT_NAME = os.getenv("SUB_FONT", "DejaVu Sans")
 FONTS_DIR = os.getenv("FONTS_DIR", "/usr/share/fonts")
 MAX_SECONDS = int(os.getenv("MAX_SECONDS", "180"))
 FFMPEG_THREADS = os.getenv("FFMPEG_THREADS", "2")
-# Un solo render a la vez: protege la RAM del VPS (sube MAX_JOBS si tienes más)
 _gate = asyncio.Semaphore(int(os.getenv("MAX_JOBS", "1")))
 
-Palabra = Tuple[float, float, str]               # (inicio_s, fin_s, texto)
+Palabra = Tuple[float, float, str]
 
 
-# ----------------------------------------------------------------------------
-# Utilidades de proceso
-# ----------------------------------------------------------------------------
 async def run(cmd: List[str], cwd: Optional[str] = None) -> str:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -73,7 +68,6 @@ async def run(cmd: List[str], cwd: Optional[str] = None) -> str:
 
 
 async def sondear(path: Path) -> dict:
-    """Devuelve duración y, si hay video, ancho/alto."""
     import json
 
     out = await run(
@@ -107,9 +101,6 @@ def guardar(up: UploadFile, destino: Path) -> None:
         shutil.copyfileobj(up.file, f, 1024 * 1024)
 
 
-# ----------------------------------------------------------------------------
-# Locución + timestamps palabra por palabra (edge-tts)
-# ----------------------------------------------------------------------------
 async def sintetizar(texto: str, voz: str, velocidad: str, mp3: Path) -> List[Palabra]:
     try:
         com = edge_tts.Communicate(texto, voz, rate=velocidad, boundary="WordBoundary")
@@ -137,9 +128,6 @@ def palabras_de_respaldo(guion: str, dur: float) -> List[Palabra]:
     return [(i * paso, (i + 1) * paso, w) for i, w in enumerate(ws)]
 
 
-# ----------------------------------------------------------------------------
-# Subtítulos .ass (estilo TikTok/Reels) + banner del título
-# ----------------------------------------------------------------------------
 def _t(seg: float) -> str:
     cs = int(round(max(seg, 0) * 100))
     h, cs = divmod(cs, 360000)
@@ -237,9 +225,6 @@ def construir_ass(
     return cab + "\n".join(ev) + "\n"
 
 
-# ----------------------------------------------------------------------------
-# Variantes anti-hash
-# ----------------------------------------------------------------------------
 @dataclass
 class Variante:
     idx: int
@@ -285,9 +270,6 @@ def generar_variantes(n: int, permitir_espejo: bool, seed: str) -> List[Variante
     return out
 
 
-# ----------------------------------------------------------------------------
-# Render de una variante
-# ----------------------------------------------------------------------------
 def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
                       modo: str, ass_name: str) -> str:
     s = v.velocidad
@@ -369,12 +351,86 @@ async def renderizar(workdir: Path, info: dict, v: Variante, T: float, hay_music
     return workdir / salida
 
 
-# ----------------------------------------------------------------------------
-# Endpoints
-# ----------------------------------------------------------------------------
 @app.get("/health")
 async def health():
     return {"ok": True}
+
+
+@app.post("/preparar_proxy")
+async def preparar_proxy(video: UploadFile = File(...)):
+    job = uuid.uuid4().hex[:8]
+    workdir = Path(tempfile.mkdtemp(prefix=f"proxy_{job}_"))
+    limpiar = BackgroundTask(shutil.rmtree, workdir, ignore_errors=True)
+    try:
+        async with _gate:
+            src = workdir / "full.mp4"
+            dst = workdir / f"proxy_{job}.mp4"
+            await asyncio.to_thread(guardar, video, src)
+            info = await sondear(src)
+            await run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src),
+                "-vf", "scale=-2:360,fps=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
+                "-an", "-threads", FFMPEG_THREADS,
+                str(dst)
+            ], cwd=str(workdir))
+            src.unlink(missing_ok=True)
+        return FileResponse(
+            dst,
+            media_type="video/mp4",
+            filename=dst.name,
+            headers={"X-Duracion-Total": f"{info.get('dur', 0):.2f}"},
+            background=limpiar,
+        )
+    except Exception as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(500, f"Error creando proxy: {e}")
+
+
+@app.post("/cortar_tramo")
+async def cortar_tramo(
+    video: UploadFile = File(...),
+    inicio_seg: float = Form(...),
+    duracion_seg: float = Form(25.0),
+):
+    job = uuid.uuid4().hex[:8]
+    workdir = Path(tempfile.mkdtemp(prefix=f"cut_{job}_"))
+    limpiar = BackgroundTask(shutil.rmtree, workdir, ignore_errors=True)
+    try:
+        async with _gate:
+            src = workdir / "full.mp4"
+            dst = workdir / f"corte_{job}.mp4"
+            await asyncio.to_thread(guardar, video, src)
+            try:
+                await run([
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{max(inicio_seg, 0):.3f}",
+                    "-i", str(src),
+                    "-t", f"{max(duracion_seg, 5):.3f}",
+                    "-c", "copy", "-avoid_negative_ts", "1",
+                    str(dst)
+                ], cwd=str(workdir))
+            except RuntimeError:
+                await run([
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{max(inicio_seg, 0):.3f}",
+                    "-i", str(src),
+                    "-t", f"{max(duracion_seg, 5):.3f}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                    "-an", "-threads", FFMPEG_THREADS,
+                    str(dst)
+                ], cwd=str(workdir))
+            src.unlink(missing_ok=True)
+        return FileResponse(
+            dst,
+            media_type="video/mp4",
+            filename=dst.name,
+            background=limpiar,
+        )
+    except Exception as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(500, f"Error cortando tramo: {e}")
 
 
 @app.post("/editar_avanzado")
