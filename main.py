@@ -14,12 +14,15 @@ POST /preparar_proxy
     para enviarla a Gemini Vision sin saturar la RAM del VPS.
 
 POST /cortar_tramo
-    Recibe el video original (.mp4), inicio_seg y duracion_seg,
-    y extrae el corte exacto sin pérdida (-c copy).
+    Recibe el video original (.mp4), y:
+      - Opción A (varios tramos unidos): segmentos_json = '[{"inicio_seg": 10, "duracion_seg": 10}, ...]'
+      - Opción B (un solo tramo): inicio_seg y duracion_seg.
+    Devuelve un único .mp4 con los cortes unidos en orden.
 
 GET /health
 """
 import asyncio
+import json
 import math
 import os
 import random
@@ -37,7 +40,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="video-engine", version="2.4.0")
+app = FastAPI(title="video-engine", version="2.6.0")
 
 W, H = 1080, 1920
 BANNER_H = 300
@@ -68,8 +71,6 @@ async def run(cmd: List[str], cwd: Optional[str] = None) -> str:
 
 
 async def sondear(path: Path) -> dict:
-    import json
-
     out = await run(
         [
             "ffprobe", "-v", "error", "-print_format", "json",
@@ -391,8 +392,9 @@ async def preparar_proxy(video: UploadFile = File(...)):
 @app.post("/cortar_tramo")
 async def cortar_tramo(
     video: UploadFile = File(...),
-    inicio_seg: float = Form(...),
+    inicio_seg: float = Form(0.0),
     duracion_seg: float = Form(25.0),
+    segmentos_json: str = Form(""),
 ):
     job = uuid.uuid4().hex[:8]
     workdir = Path(tempfile.mkdtemp(prefix=f"cut_{job}_"))
@@ -402,25 +404,70 @@ async def cortar_tramo(
             src = workdir / "full.mp4"
             dst = workdir / f"corte_{job}.mp4"
             await asyncio.to_thread(guardar, video, src)
-            try:
-                await run([
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-ss", f"{max(inicio_seg, 0):.3f}",
-                    "-i", str(src),
-                    "-t", f"{max(duracion_seg, 5):.3f}",
-                    "-c", "copy", "-avoid_negative_ts", "1",
-                    str(dst)
-                ], cwd=str(workdir))
-            except RuntimeError:
-                await run([
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-ss", f"{max(inicio_seg, 0):.3f}",
-                    "-i", str(src),
-                    "-t", f"{max(duracion_seg, 5):.3f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                    "-an", "-threads", FFMPEG_THREADS,
-                    str(dst)
-                ], cwd=str(workdir))
+
+            segmentos = []
+            if segmentos_json and segmentos_json.strip():
+                try:
+                    parsed = json.loads(segmentos_json)
+                    if isinstance(parsed, list):
+                        for s in parsed:
+                            ini = max(float(s.get("inicio_seg", s.get("inicio", 0))), 0.0)
+                            dur = max(float(s.get("duracion_seg", s.get("duracion", 10))), 2.0)
+                            segmentos.append((ini, dur))
+                except Exception:
+                    segmentos = []
+
+            if not segmentos:
+                segmentos = [(max(inicio_seg, 0.0), max(duracion_seg, 2.0))]
+
+            partes: List[Path] = []
+            for idx, (ini, dur) in enumerate(segmentos):
+                p = workdir / f"part_{idx:02d}.mp4"
+                try:
+                    await run([
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{ini:.3f}",
+                        "-i", str(src),
+                        "-t", f"{dur:.3f}",
+                        "-c", "copy", "-avoid_negative_ts", "1",
+                        str(p)
+                    ], cwd=str(workdir))
+                except RuntimeError:
+                    await run([
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{ini:.3f}",
+                        "-i", str(src),
+                        "-t", f"{dur:.3f}",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                        "-an", "-threads", FFMPEG_THREADS,
+                        str(p)
+                    ], cwd=str(workdir))
+                partes.append(p)
+
+            if len(partes) == 1:
+                shutil.move(str(partes[0]), str(dst))
+            else:
+                lista_txt = workdir / "concat.txt"
+                lista_txt.write_text(
+                    "\n".join(f"file '{p.name}'" for p in partes) + "\n",
+                    encoding="utf-8",
+                )
+                try:
+                    await run([
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "concat", "-safe", "0", "-i", str(lista_txt),
+                        "-c", "copy",
+                        str(dst)
+                    ], cwd=str(workdir))
+                except RuntimeError:
+                    await run([
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "concat", "-safe", "0", "-i", str(lista_txt),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                        "-an", "-threads", FFMPEG_THREADS,
+                        str(dst)
+                    ], cwd=str(workdir))
+
             src.unlink(missing_ok=True)
         return FileResponse(
             dst,
@@ -440,7 +487,7 @@ async def editar_avanzado(
     guion: str = Form(...),
     titulo_superior: str = Form(""),
     voz: str = Form("es-MX-JorgeNeural"),
-    velocidad: str = Form("+12%"),
+    velocidad: str = Form("+22%"),
     variantes: int = Form(1),
     permitir_espejo: bool = Form(False),
     modo_encuadre: str = Form("difuminado", description="relleno | difuminado"),
@@ -450,7 +497,7 @@ async def editar_avanzado(
     if not 1 <= variantes <= 20:
         raise HTTPException(422, "variantes debe estar entre 1 y 20")
     if not re.fullmatch(r"[+-]\d{1,3}%", velocidad.strip()):
-        raise HTTPException(422, "velocidad debe verse como '+12%' o '-5%'")
+        raise HTTPException(422, "velocidad debe verse como '+22%' o '-5%'")
     if not re.fullmatch(r"[a-z]{2,3}-[A-Z]{2}-\w+", voz.strip()):
         raise HTTPException(422, "voz inválida, ej. es-MX-JorgeNeural")
     if modo_encuadre not in ("relleno", "difuminado"):
