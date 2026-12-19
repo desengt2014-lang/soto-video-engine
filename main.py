@@ -3,6 +3,7 @@ video-engine  ·  FastAPI + FFmpeg + edge-tts
 ------------------------------------------------------------
 POST /editar_avanzado
     Recibe un clip crudo (.mp4), música opcional (.mp3) y un guion.
+    Si existe sigueme.mp4 en la raíz, lo pega automáticamente al final.
     Devuelve un ZIP con N variantes únicas en 1080x1920 (9:16).
 
 POST /variantes_capcut
@@ -40,7 +41,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="video-engine", version="2.6.0")
+app = FastAPI(title="video-engine", version="2.7.0")
 
 W, H = 1080, 1920
 BANNER_H = 300
@@ -49,6 +50,8 @@ FONT_NAME = os.getenv("SUB_FONT", "DejaVu Sans")
 FONTS_DIR = os.getenv("FONTS_DIR", "/usr/share/fonts")
 MAX_SECONDS = int(os.getenv("MAX_SECONDS", "180"))
 FFMPEG_THREADS = os.getenv("FFMPEG_THREADS", "2")
+APP_DIR = Path(__file__).resolve().parent
+OUTRO_FILE = APP_DIR / "sigueme.mp4"
 _gate = asyncio.Semaphore(int(os.getenv("MAX_JOBS", "1")))
 
 Palabra = Tuple[float, float, str]
@@ -320,6 +323,64 @@ def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
     return vf + af
 
 
+async def pegar_outro(workdir: Path, video_principal: Path, outro: Path) -> Path:
+    info_outro = await sondear(outro)
+    outro_norm = workdir / "outro_norm.mp4"
+    if info_outro.get("has_audio", False):
+        cmd_norm = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(outro),
+            "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+            "-threads", FFMPEG_THREADS,
+            str(outro_norm),
+        ]
+    else:
+        cmd_norm = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(outro),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+            "-shortest",
+            "-threads", FFMPEG_THREADS,
+            str(outro_norm),
+        ]
+    await run(cmd_norm, cwd=str(workdir))
+
+    lista_txt = workdir / f"concat_{video_principal.stem}.txt"
+    lista_txt.write_text(
+        f"file '{video_principal.name}'\nfile '{outro_norm.name}'\n",
+        encoding="utf-8",
+    )
+    salida_final = workdir / f"{video_principal.stem}_final.mp4"
+    try:
+        await run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(lista_txt),
+            "-c", "copy", "-movflags", "+faststart",
+            str(salida_final),
+        ], cwd=str(workdir))
+    except RuntimeError:
+        await run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(lista_txt),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-r", "30",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+            "-movflags", "+faststart", "-threads", FFMPEG_THREADS,
+            str(salida_final),
+        ], cwd=str(workdir))
+
+    outro_norm.unlink(missing_ok=True)
+    lista_txt.unlink(missing_ok=True)
+    video_principal.unlink(missing_ok=True)
+    shutil.move(str(salida_final), str(video_principal))
+    return video_principal
+
+
 async def renderizar(workdir: Path, info: dict, v: Variante, T: float, hay_musica: bool,
                      modo: str, titulo: str, palabras: List[Palabra], resaltar: bool) -> Path:
     s = v.velocidad
@@ -349,12 +410,17 @@ async def renderizar(workdir: Path, info: dict, v: Variante, T: float, hay_music
         salida,
     ]
     await run(cmd, cwd=str(workdir))
-    return workdir / salida
+    video_path = workdir / salida
+
+    if OUTRO_FILE.exists() and OUTRO_FILE.is_file():
+        video_path = await pegar_outro(workdir, video_path, OUTRO_FILE)
+
+    return video_path
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    return {"ok": True, "outro_encontrado": OUTRO_FILE.exists()}
 
 
 @app.post("/preparar_proxy")
