@@ -37,7 +37,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="video-engine", version="2.3.0")
+app = FastAPI(title="video-engine", version="2.4.0")
 
 W, H = 1080, 1920
 BANNER_H = 300
@@ -261,7 +261,7 @@ def generar_variantes(n: int, permitir_espejo: bool, seed: str) -> List[Variante
                 contraste=round(rng.uniform(0.97, 1.05), 3),
                 saturacion=round(rng.uniform(0.96, 1.08), 3),
                 espejo=bool(permitir_espejo and i % 2 == 1),
-                crf=rng.randint(20, 23),
+                crf=18,
                 dx=rng.randint(-6, 6),
                 dy=rng.randint(-6, 6),
                 offset_musica=round(rng.uniform(0, 8), 2),
@@ -281,7 +281,7 @@ def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
         vf = (
             f"[0:v]setpts=PTS/{s:.4f},fps=30{flip},split=2[a][b];"
             f"[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30:6[bg];"
-            f"[b]scale={fw}:-2[fg];"
+            f"[b]scale={fw}:-2:flags=lanczos,unsharp=5:5:0.6:3:3:0.3[fg];"
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{eq},format=yuv420p[v0];"
         )
     else:
@@ -291,8 +291,8 @@ def construir_filtros(info: dict, v: Variante, T: float, hay_musica: bool,
         cx = min(max((sw - W) // 2 + v.dx, 0), sw - W)
         cy = min(max((sh - H) // 2 + v.dy, 0), sh - H)
         vf = (
-            f"[0:v]setpts=PTS/{s:.4f},fps=30{flip},scale={sw}:{sh},"
-            f"crop={W}:{H}:{cx}:{cy},{eq},format=yuv420p[v0];"
+            f"[0:v]setpts=PTS/{s:.4f},fps=30{flip},scale={sw}:{sh}:flags=lanczos,"
+            f"crop={W}:{H}:{cx}:{cy},unsharp=5:5:0.6:3:3:0.3,{eq},format=yuv420p[v0];"
         )
 
     vf += (
@@ -339,7 +339,7 @@ async def renderizar(workdir: Path, info: dict, v: Variante, T: float, hay_music
         "-filter_complex", fc,
         "-map", "[vout]", "-map", "[aout]",
         "-t", f"{dur_final:.3f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(v.crf),
+        "-c:v", "libx264", "-preset", "fast", "-crf", str(v.crf),
         "-pix_fmt", "yuv420p", "-r", "30", "-threads", FFMPEG_THREADS,
         "-c:a", "aac", "-b:a", "160k", "-ar", "44100",
         "-movflags", "+faststart",
@@ -443,7 +443,7 @@ async def editar_avanzado(
     velocidad: str = Form("+12%"),
     variantes: int = Form(1),
     permitir_espejo: bool = Form(False),
-    modo_encuadre: str = Form("relleno", description="relleno | difuminado"),
+    modo_encuadre: str = Form("difuminado", description="relleno | difuminado"),
     ajustar_a: str = Form("locucion", description="locucion | video"),
     resaltar_palabra: bool = Form(True),
 ):
@@ -511,96 +511,3 @@ async def editar_avanzado(
             filename=zip_path.name,
             headers={"X-Variantes": str(len(archivos)), "X-Duracion-Fuente": f"{T:.2f}"},
             background=limpiar,
-        )
-    except HTTPException:
-        shutil.rmtree(workdir, ignore_errors=True)
-        raise
-    except Exception as e:
-        shutil.rmtree(workdir, ignore_errors=True)
-        raise HTTPException(500, f"Error procesando el video: {e}")
-
-
-@app.post("/variantes_capcut")
-async def variantes_capcut(
-    video: UploadFile = File(...),
-    cantidad: int = Form(10),
-    prefijo: str = Form("GTA_v"),
-):
-    if not 1 <= cantidad <= 20:
-        raise HTTPException(422, "cantidad debe estar entre 1 y 20")
-
-    job = uuid.uuid4().hex[:8]
-    workdir = Path(tempfile.mkdtemp(prefix=f"capcut_{job}_"))
-    limpiar = BackgroundTask(shutil.rmtree, workdir, ignore_errors=True)
-
-    try:
-        async with _gate:
-            input_path = workdir / "original.mp4"
-            await asyncio.to_thread(guardar, video, input_path)
-            info = await sondear(input_path)
-            has_audio = info.get("has_audio", False)
-
-            rng = random.Random(job)
-            zip_path = workdir / f"variantes_{job}.zip"
-
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
-                for i in range(1, cantidad + 1):
-                    vel = round(rng.uniform(0.988, 1.012), 4)
-                    pts = round(1.0 / vel, 5)
-                    brillo = round(rng.uniform(-0.012, 0.012), 4)
-                    contraste = round(rng.uniform(0.988, 1.012), 4)
-                    saturacion = round(rng.uniform(0.988, 1.012), 4)
-                    vol_db = round(rng.uniform(-0.3, 0.3), 2)
-
-                    out_name = f"{prefijo}{i:02d}.mp4"
-                    out_path = workdir / out_name
-                    vf = f"setpts={pts}*PTS,eq=brightness={brillo}:contrast={contraste}:saturation={saturacion}"
-
-                    if has_audio:
-                        cmd = [
-                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                            "-i", str(input_path),
-                            "-vf", vf,
-                            "-af", f"atempo={vel},volume={vol_db}dB",
-                            "-c:v", "libx264", "-crf", "19", "-preset", "veryfast",
-                            "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
-                            "-c:a", "aac", "-b:a", "160k",
-                            "-map_metadata", "-1", "-map_chapters", "-1",
-                            "-fflags", "+bitexact",
-                            "-movflags", "+faststart",
-                            str(out_path),
-                        ]
-                    else:
-                        cmd = [
-                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                            "-i", str(input_path),
-                            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                            "-vf", vf,
-                            "-c:v", "libx264", "-crf", "19", "-preset", "veryfast",
-                            "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
-                            "-c:a", "aac", "-b:a", "128k",
-                            "-shortest",
-                            "-map_metadata", "-1", "-map_chapters", "-1",
-                            "-fflags", "+bitexact",
-                            "-movflags", "+faststart",
-                            str(out_path),
-                        ]
-
-                    await run(cmd, cwd=str(workdir))
-                    zf.write(out_path, arcname=out_name)
-                    out_path.unlink(missing_ok=True)
-
-            input_path.unlink(missing_ok=True)
-
-        return FileResponse(
-            zip_path,
-            media_type="application/zip",
-            filename=zip_path.name,
-            background=limpiar,
-        )
-    except HTTPException:
-        shutil.rmtree(workdir, ignore_errors=True)
-        raise
-    except Exception as e:
-        shutil.rmtree(workdir, ignore_errors=True)
-        raise HTTPException(500, f"Error generando variantes CapCut: {e}")
