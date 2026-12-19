@@ -505,9 +505,15 @@ async def editar_avanzado(
                 for a in archivos:
                     z.write(a, arcname=a.name)
 
-        return FileResponse(
+return FileResponse(
             zip_path,
             media_type="application/zip",
             filename=zip_path.name,
-            headers={"X-Variantes": str(len(archivos)), "X-Duracion-Fuente": f"{T:.2f}"},
             background=limpiar,
+        )
+    except HTTPException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except Exception as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(500, f"Error generando variantes CapCut: {e}")
