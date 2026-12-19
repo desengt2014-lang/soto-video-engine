@@ -505,7 +505,94 @@ async def editar_avanzado(
                 for a in archivos:
                     z.write(a, arcname=a.name)
 
-return FileResponse(
+        return FileResponse(
+            zip_path,
+            media_type="application/zip",
+            filename=zip_path.name,
+            headers={"X-Variantes": str(len(archivos)), "X-Duracion-Fuente": f"{T:.2f}"},
+            background=limpiar,
+        )
+    except HTTPException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except Exception as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(500, f"Error procesando el video: {e}")
+
+
+@app.post("/variantes_capcut")
+async def variantes_capcut(
+    video: UploadFile = File(...),
+    cantidad: int = Form(10),
+    prefijo: str = Form("GTA_v"),
+):
+    if not 1 <= cantidad <= 20:
+        raise HTTPException(422, "cantidad debe estar entre 1 y 20")
+
+    job = uuid.uuid4().hex[:8]
+    workdir = Path(tempfile.mkdtemp(prefix=f"capcut_{job}_"))
+    limpiar = BackgroundTask(shutil.rmtree, workdir, ignore_errors=True)
+
+    try:
+        async with _gate:
+            input_path = workdir / "original.mp4"
+            await asyncio.to_thread(guardar, video, input_path)
+            info = await sondear(input_path)
+            has_audio = info.get("has_audio", False)
+
+            rng = random.Random(job)
+            zip_path = workdir / f"variantes_{job}.zip"
+
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+                for i in range(1, cantidad + 1):
+                    vel = round(rng.uniform(0.988, 1.012), 4)
+                    pts = round(1.0 / vel, 5)
+                    brillo = round(rng.uniform(-0.012, 0.012), 4)
+                    contraste = round(rng.uniform(0.988, 1.012), 4)
+                    saturacion = round(rng.uniform(0.988, 1.012), 4)
+                    vol_db = round(rng.uniform(-0.3, 0.3), 2)
+
+                    out_name = f"{prefijo}{i:02d}.mp4"
+                    out_path = workdir / out_name
+                    vf = f"setpts={pts}*PTS,eq=brightness={brillo}:contrast={contraste}:saturation={saturacion}"
+
+                    if has_audio:
+                        cmd = [
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(input_path),
+                            "-vf", vf,
+                            "-af", f"atempo={vel},volume={vol_db}dB",
+                            "-c:v", "libx264", "-crf", "19", "-preset", "veryfast",
+                            "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
+                            "-c:a", "aac", "-b:a", "160k",
+                            "-map_metadata", "-1", "-map_chapters", "-1",
+                            "-fflags", "+bitexact",
+                            "-movflags", "+faststart",
+                            str(out_path),
+                        ]
+                    else:
+                        cmd = [
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(input_path),
+                            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                            "-vf", vf,
+                            "-c:v", "libx264", "-crf", "19", "-preset", "veryfast",
+                            "-pix_fmt", "yuv420p", "-threads", FFMPEG_THREADS,
+                            "-c:a", "aac", "-b:a", "128k",
+                            "-shortest",
+                            "-map_metadata", "-1", "-map_chapters", "-1",
+                            "-fflags", "+bitexact",
+                            "-movflags", "+faststart",
+                            str(out_path),
+                        ]
+
+                    await run(cmd, cwd=str(workdir))
+                    zf.write(out_path, arcname=out_name)
+                    out_path.unlink(missing_ok=True)
+
+            input_path.unlink(missing_ok=True)
+
+        return FileResponse(
             zip_path,
             media_type="application/zip",
             filename=zip_path.name,
