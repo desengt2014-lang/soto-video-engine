@@ -12,7 +12,8 @@ POST /variantes_capcut
 
 POST /preparar_proxy
     Recibe un video largo (.mp4) y devuelve una copia ligera 360p a 1 fps
-    para enviarla a Gemini Vision sin saturar la RAM del VPS.
+    CON audio mono liviano (16kHz, 32k) para enviarla a Gemini Vision
+    sin saturar la RAM del VPS.
 
 POST /cortar_tramo
     Recibe el video original (.mp4), y:
@@ -439,7 +440,8 @@ async def preparar_proxy(video: UploadFile = File(...)):
                 "-i", str(src),
                 "-vf", "scale=-2:360,fps=1",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
-                "-an", "-threads", FFMPEG_THREADS,
+                "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                "-threads", FFMPEG_THREADS,
                 str(dst)
             ], cwd=str(workdir))
             src.unlink(missing_ok=True)
